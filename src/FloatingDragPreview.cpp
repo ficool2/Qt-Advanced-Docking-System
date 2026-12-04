@@ -159,7 +159,7 @@ void FloatingDragPreviewPrivate::updateDropOverlays(const QPoint &GlobalPos)
 		auto Containers = DockManager->dockContainers();
 		for (auto ContainerWidget : Containers)
 		{
-			if (!ContainerWidget->isVisible())
+			if (!ContainerWidget->isVisible() || ContainerWidget->isFloatingToolBar())
 			{
 				continue;
 			}

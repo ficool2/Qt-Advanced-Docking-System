@@ -84,6 +84,7 @@ set(ads_SRCS
     DockManager.cpp
     DockOverlay.cpp
     DockSplitter.cpp
+    DockToolBar.cpp
     DockWidget.cpp
     DockWidgetTab.cpp
     DockingStateReader.cpp
@@ -111,6 +112,7 @@ set(ads_HEADERS
     DockManager.h
     DockOverlay.h
     DockSplitter.h
+    DockToolBar.h
     DockWidget.h
     DockWidgetTab.h
     DockingStateReader.h

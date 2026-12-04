@@ -53,6 +53,10 @@
 #include "DockComponentsFactory.h"
 #include "DockWidgetTab.h"
 #include "DockingStateReader.h"
+#include "DockToolBar.h"
+
+#include <QResizeEvent>
+#include <QToolBar>
 
 
 namespace ads
@@ -83,8 +87,22 @@ private:
 	QList<QPointer<QWidget>> m_Widgets;
 	int m_CurrentIndex = -1;
 	QWidget* m_CurrentWidget = nullptr;
+	QWidget* m_Anchor = nullptr;
+
+	/**
+	 * Index of the current widget in the parent layout
+	 */
+	int contentIndex() const
+	{
+		return m_Anchor ? m_ParentLayout->indexOf(m_Anchor) + 1 : 1;
+	}
 
 public:
+	void setAnchor(QWidget* Anchor)
+	{
+		m_Anchor = Anchor;
+	}
+
 	/**
 	 * Creates an instance with the given parent layout
 	 */
@@ -134,7 +152,7 @@ public:
 	{
 		if (currentWidget() == Widget)
 		{
-			auto LayoutItem = m_ParentLayout->takeAt(1);
+			auto LayoutItem = m_ParentLayout->takeAt(contentIndex());
 			if (LayoutItem)
 			{
 				LayoutItem->widget()->setParent(nullptr);
@@ -181,7 +199,7 @@ public:
 
 		if (m_CurrentWidget)
 		{
-			auto LayoutItem = m_ParentLayout->takeAt(1);
+			auto LayoutItem = m_ParentLayout->takeAt(contentIndex());
 			if (LayoutItem)
 			{
 				LayoutItem->widget()->setParent(nullptr);
@@ -189,7 +207,7 @@ public:
 			delete LayoutItem;
 		}
 
-		m_ParentLayout->insertWidget(1, next);
+		m_ParentLayout->insertWidget(contentIndex(), next);
 		if (prev)
 		{
 			prev->hide();
@@ -266,6 +284,16 @@ struct DockAreaWidgetPrivate
 	DockWidgetAreas		AllowedAreas	= DefaultAllowedAreas;
 	QSize MinSizeHint;
 	CDockAreaWidget::DockAreaFlags Flags{CDockAreaWidget::DefaultFlags};
+	CDockToolBarHandle* ToolBarHandle = nullptr;
+	Qt::Orientation ToolBarOrientation = Qt::Horizontal;
+	bool ToolBarMode = false;
+	int ToolBarLineThickness = 0;
+	QPointer<CDockWidget> ToolBarDockWidget;
+
+	/**
+	 * Switches between a toolbar handle and title bar
+	 */
+	void updateToolBarMode();
 
 	/**
 	 * Private data constructor
@@ -380,6 +408,49 @@ void DockAreaWidgetPrivate::createTitleBar()
 
 
 //============================================================================
+void DockAreaWidgetPrivate::updateToolBarMode()
+{
+	QToolBar* ToolBar = internal::toolBarOf(_this);
+	bool Mode = (ToolBar != nullptr);
+	if (Mode == ToolBarMode)
+	{
+		return;
+	}
+
+	ToolBarMode = Mode;
+	if (Mode)
+	{
+		if (!ToolBarHandle)
+		{
+			ToolBarHandle = new CDockToolBarHandle(_this);
+			Layout->insertWidget(0, ToolBarHandle);
+		}
+		ToolBarHandle->show();
+		TitleBar->hide();
+		ToolBarDockWidget = _this->dockWidget(0);
+		// TODO get a better approach
+		ToolBarDockWidget->setStyleSheet(QStringLiteral("ads--CDockWidget { background: palette(window); border: none; }"));
+		_this->setToolBarOrientation(ToolBar->orientation());
+	}
+	else
+	{
+		if (ToolBarHandle)
+		{
+			ToolBarHandle->hide();
+		}
+		if (ToolBarDockWidget)
+		{
+			ToolBarDockWidget->setStyleSheet(QString());
+			ToolBarDockWidget = nullptr;
+		}
+		Layout->setDirection(QBoxLayout::TopToBottom);
+		_this->setMinimumSize(0, 0);
+		_this->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+	}
+}
+
+
+//============================================================================
 void DockAreaWidgetPrivate::updateTitleBarButtonStates()
 {
 	if (_this->isHidden())
@@ -460,6 +531,7 @@ CDockAreaWidget::CDockAreaWidget(CDockManager* DockManager, CDockContainerWidget
 
 	d->createTitleBar();
 	d->ContentsLayout = new DockAreaLayout(d->Layout);
+	d->ContentsLayout->setAnchor(d->TitleBar);
 
 	if (CDockManager::testConfigFlag(CDockManager::UseNativeWindows))
 	{
@@ -563,6 +635,7 @@ void CDockAreaWidget::insertDockWidget(int index, CDockWidget* DockWidget,
 	{
 		DockWidget->toggleViewInternal(true);
 	}
+	d->updateToolBarMode();
 	d->updateTitleBarButtonStates();
     updateTitleBarVisibility();
 }
@@ -621,6 +694,7 @@ void CDockAreaWidget::removeDockWidget(CDockWidget* DockWidget)
 		hideAreaWithNoVisibleContent();
 	}
 
+	d->updateToolBarMode();
 	d->updateTitleBarButtonStates();
 	updateTitleBarVisibility();
 	d->updateMinimumSizeHint();
@@ -886,6 +960,12 @@ void CDockAreaWidget::updateTitleBarVisibility()
     	return;
     }
 
+    if (d->ToolBarMode)
+    {
+    	d->TitleBar->setVisible(false);
+    	return;
+    }
+
     bool IsAutoHide = isAutoHide();
     if (!CDockManager::testConfigFlag(CDockManager::AlwaysShowTabs))
     {
@@ -1011,6 +1091,12 @@ void CDockAreaWidget::saveState(QXmlStreamWriter& s) const
 	{
 		s.writeAttribute("Flags", QString::number(d->Flags, 16));
 	}
+
+	if (d->ToolBarMode)
+	{
+		s.writeAttribute("ToolBar", (d->ToolBarOrientation == Qt::Horizontal) ? "|" : "-");
+	}
+	
     ADS_PRINT("CDockAreaWidget::saveState TabCount: " << d->ContentsLayout->count()
             << " Current: " << Name);
 	for (int i = 0; i < d->ContentsLayout->count(); ++i)
@@ -1035,6 +1121,7 @@ bool CDockAreaWidget::restoreState(CDockingStateReader& s, CDockAreaWidget*& Cre
 #endif
 
 	QString CurrentDockWidget = s.attributes().value("Current").toString();
+	QString ToolBarOrientation = s.attributes().value("ToolBar").toString();
     ADS_PRINT("Restore NodeDockArea Tabs: " << Tabs << " Current: "
             << CurrentDockWidget);
 
@@ -1111,6 +1198,11 @@ bool CDockAreaWidget::restoreState(CDockingStateReader& s, CDockAreaWidget*& Cre
 	else
 	{
 		DockArea->setProperty("currentDockWidget", CurrentDockWidget);
+		
+		if (DockArea->isToolBarArea() && !ToolBarOrientation.isEmpty())
+		{
+			DockArea->setToolBarOrientation(ToolBarOrientation.startsWith("|") ? Qt::Horizontal : Qt::Vertical);
+		}
 	}
 
 	CreatedWidget = DockArea;
@@ -1229,7 +1321,14 @@ void CDockAreaWidget::setAllowedAreas(DockWidgetAreas areas)
 //============================================================================
 DockWidgetAreas CDockAreaWidget::allowedAreas() const
 {
-	return d->AllowedAreas;
+	if (d->ToolBarMode)
+	{
+		return NoDockWidgetArea;
+	}
+	else
+	{
+		return d->AllowedAreas;
+	}
 }
 
 
@@ -1504,6 +1603,11 @@ bool CDockAreaWidget::containsCentralWidget() const
 //============================================================================
 QSize CDockAreaWidget::minimumSizeHint() const
 {
+	if (d->ToolBarMode)
+	{
+		return Super::minimumSizeHint();
+	}
+
 	if (!d->MinSizeHint.isValid())
 	{
 		return Super::minimumSizeHint();
@@ -1544,6 +1648,137 @@ bool CDockAreaWidget::isTopLevelArea() const
 	}
 
 	return (Container->topLevelDockArea() == this);
+}
+
+
+//============================================================================
+bool CDockAreaWidget::isToolBarArea() const
+{
+	return d->ToolBarMode;
+}
+
+
+//============================================================================
+Qt::Orientation CDockAreaWidget::toolBarOrientation() const
+{
+	return d->ToolBarOrientation;
+}
+
+
+//============================================================================
+void CDockAreaWidget::setToolBarOrientation(Qt::Orientation Orientation)
+{
+	d->ToolBarOrientation = Orientation;
+	if (!d->ToolBarMode)
+	{
+		return;
+	}
+
+	if (QToolBar* ToolBar = internal::toolBarOf(this))
+	{
+		ToolBar->setOrientation(Orientation);
+		ToolBar->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+	}
+	
+	d->Layout->setDirection((Orientation == Qt::Horizontal) ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom);
+	d->ToolBarHandle->setOrientation(Orientation);
+	updateToolBarConstraints();
+	updateGeometry();
+}
+
+
+//============================================================================
+QSize CDockAreaWidget::toolBarSizeHint() const
+{
+	QToolBar* ToolBar = internal::toolBarOf(this);
+	if (!d->ToolBarMode || !ToolBar)
+	{
+		return sizeHint();
+	}
+
+	QSize Hint = ToolBar->sizeHint();
+	QSize Handle = d->ToolBarHandle->sizeHint();
+	if (d->ToolBarOrientation == Qt::Horizontal)
+	{
+		return QSize(Handle.width() + Hint.width(), Hint.height());
+	}
+	
+	return QSize(Hint.width(), Handle.height() + Hint.height());
+}
+
+
+//============================================================================
+void CDockAreaWidget::setToolBarLineThickness(int Thickness)
+{
+	if (d->ToolBarLineThickness == Thickness)
+	{
+		return;
+	}
+
+	d->ToolBarLineThickness = Thickness;
+	updateToolBarConstraints();
+}
+
+
+//============================================================================
+void CDockAreaWidget::updateToolBarConstraints()
+{
+	QToolBar* ToolBar = internal::toolBarOf(this);
+	if (!d->ToolBarMode || !ToolBar)
+	{
+		return;
+	}
+
+	const int Handle = style()->pixelMetric(QStyle::PM_ToolBarHandleExtent, nullptr, this);
+	auto Container = dockContainer();
+	if (Container && Container->isFloating())
+	{
+		d->ToolBarLineThickness = 0;
+		setMinimumSize(internal::toolBarThickness(ToolBar, Qt::Vertical),
+			internal::toolBarThickness(ToolBar, Qt::Horizontal));
+		setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+		return;
+	}
+
+	int Thickness = qMax(internal::toolBarThickness(ToolBar, d->ToolBarOrientation), d->ToolBarLineThickness);
+	QSize Min = ToolBar->minimumSizeHint();
+	if (d->ToolBarOrientation == Qt::Horizontal)
+	{
+		setMinimumSize(Handle + Min.width(), Thickness);
+		setMaximumSize(QWIDGETSIZE_MAX, Thickness);
+	}
+	else
+	{
+		setMinimumSize(Thickness, Handle + Min.height());
+		setMaximumSize(Thickness, QWIDGETSIZE_MAX);
+	}
+}
+
+
+//============================================================================
+void CDockAreaWidget::resizeEvent(QResizeEvent* event)
+{
+	Super::resizeEvent(event);
+	if (!d->ToolBarMode)
+	{
+		return;
+	}
+
+	auto Container = dockContainer();
+	if (!Container || !Container->isFloating())
+	{
+		return;
+	}
+
+	const QSize Size = event->size();
+	if (Size.width() > Size.height() && d->ToolBarOrientation == Qt::Vertical)
+	{
+		setToolBarOrientation(Qt::Horizontal);
+	}
+	else if (Size.height() > Size.width() && d->ToolBarOrientation == Qt::Horizontal)
+	{
+		setToolBarOrientation(Qt::Vertical);
+	}
 }
 
 

@@ -61,6 +61,7 @@ struct DockAreaTitleBarPrivate;
 class CFloatingWidgetTitleBar;
 class CDockingStateReader;
 class CFloatingDragPreview;
+class CDockToolBarHandle;
 
 /**
  * Pure virtual interface for floating widgets.
@@ -120,6 +121,7 @@ private:
 	friend class CDockAreaWidget;
     friend class CFloatingWidgetTitleBar;
 	friend class CDockContainerWidget;
+	friend class CDockToolBarHandle;
 
 	/**
 	 * Returns the floating widget that is transported in the mime data of

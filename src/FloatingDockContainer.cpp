@@ -51,6 +51,9 @@
 #include "DockWidget.h"
 #include "DockOverlay.h"
 #include "FloatingDragPreview.h"
+#include "DockToolBar.h"
+
+#include <QStyle>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -387,6 +390,11 @@ struct FloatingDockContainerPrivate
 	bool IsResizing = false;
     bool MousePressed = false;
 #endif
+	Qt::WindowFlags NormalFlags;
+	bool ToolBarMode = false;
+	QObject* ToolBarResizer = nullptr;
+
+	void updateToolBarMode();
 
 	/**
 	 * Private data constructor
@@ -501,6 +509,17 @@ FloatingDockContainerPrivate::FloatingDockContainerPrivate(
 void FloatingDockContainerPrivate::titleMouseReleaseEvent()
 {
 	setState(DraggingInactive);
+	
+	if (DockContainer->isFloatingToolBar())
+	{
+		CDockToolBarDropIndicator::hideTarget(DockManager);
+		if (DropContainer)
+		{
+			DropContainer->dropFloatingWidget(_this, QCursor::pos());
+		}
+		return;
+	}
+
 	if (!DropContainer)
 	{
 		return;
@@ -564,6 +583,17 @@ void FloatingDockContainerPrivate::updateDropOverlays(const QPoint &GlobalPos)
     }
 #endif
 
+	if (DockContainer->isFloatingToolBar())
+	{
+		DockManager->containerOverlay()->hideOverlay();
+		DockManager->dockAreaOverlay()->hideOverlay();
+		CDockContainerWidget* MainContainer = DockManager;
+		auto Target = MainContainer->toolBarDropTarget(GlobalPos, DockContainer->floatingToolBarArea());
+		DropContainer = Target.isValid() ? MainContainer : nullptr;
+		CDockToolBarDropIndicator::showTarget(DockManager, Target);
+		return;
+	}
+
 	auto Containers = DockManager->dockContainers();
 	CDockContainerWidget *TopContainer = nullptr;
 	for (auto ContainerWidget : Containers)
@@ -573,7 +603,7 @@ void FloatingDockContainerPrivate::updateDropOverlays(const QPoint &GlobalPos)
 			continue;
 		}
 
-		if (DockContainer == ContainerWidget)
+		if (DockContainer == ContainerWidget || ContainerWidget->isFloatingToolBar())
 		{
 			continue;
 		}
@@ -608,6 +638,7 @@ void FloatingDockContainerPrivate::handleEscapeKey()
 	setState(DraggingInactive);
 	DockManager->containerOverlay()->hideOverlay();
 	DockManager->dockAreaOverlay()->hideOverlay();
+	CDockToolBarDropIndicator::hideTarget(DockManager);
 }
 
 
@@ -717,6 +748,7 @@ CFloatingDockContainer::CFloatingDockContainer(CDockManager *DockManager) :
 		}
 	}
 
+	d->NormalFlags = windowFlags();
 	DockManager->registerFloatingWidget(this);
 }
 
@@ -1100,9 +1132,193 @@ bool CFloatingDockContainer::isClosable() const
 }
 
 //============================================================================
+/**
+ * Resizes a frameless floating toolbar from its edges
+ */
+class CFloatingToolBarResizer : public QObject
+{
+public:
+	CFloatingToolBarResizer(CFloatingDockContainer* Window, QWidget* Content) :
+		QObject(Window),
+		m_Window(Window)
+	{
+		for (QWidget* Widget : {static_cast<QWidget*>(Window), Content})
+		{
+			Widget->setMouseTracking(true);
+			Widget->installEventFilter(this);
+			m_Watched.append(Widget);
+		}
+	}
+
+	~CFloatingToolBarResizer() override
+	{
+		for (auto Widget : m_Watched)
+		{
+			if (Widget)
+			{
+				Widget->removeEventFilter(this);
+				Widget->unsetCursor();
+			}
+		}
+	}
+
+	bool eventFilter(QObject* Watched, QEvent* Event) override
+	{
+		auto Widget = qobject_cast<QWidget*>(Watched);
+		if (!Widget)
+		{
+			return false;
+		}
+
+		switch (Event->type())
+		{
+			case QEvent::MouseMove:
+			{
+				auto MouseEvent = static_cast<QMouseEvent*>(Event);
+				if (MouseEvent->buttons() == Qt::NoButton)
+				{
+					updateCursor(Widget, edgesAt(Widget->mapTo(m_Window, MouseEvent->position().toPoint())));
+				}
+				return false;
+			}
+	
+			case QEvent::Leave:
+			{
+				Widget->unsetCursor();
+				return false;
+			}
+	
+			case QEvent::MouseButtonPress:
+			{
+				auto MouseEvent = static_cast<QMouseEvent*>(Event);
+				if (MouseEvent->button() != Qt::LeftButton || !m_Window->windowHandle())
+				{
+					return false;
+				}
+	
+				Qt::Edges Edges = edgesAt(Widget->mapTo(m_Window, MouseEvent->position().toPoint()));
+				if (!Edges)
+				{
+					return false;
+				}
+	
+				m_Window->windowHandle()->startSystemResize(Edges);
+				return true;
+			}
+	
+			default:
+			{
+				return false;
+			}
+		}
+	}
+
+private:
+	Qt::Edges edgesAt(const QPoint& Pos) const
+	{
+		int Margin = internal::floatingToolBarMargin() + 2;
+		QRect Rect = m_Window->rect();
+		
+		Qt::Edges Edges;
+		
+		if (Pos.x() < Margin)
+		{
+			Edges |= Qt::LeftEdge;
+		}
+		else if (Pos.x() >= Rect.width() - Margin)
+		{
+			Edges |= Qt::RightEdge;
+		}
+
+		if (Pos.y() < Margin)
+		{
+			Edges |= Qt::TopEdge;
+		}
+		else if (Pos.y() >= Rect.height() - Margin)
+		{
+			Edges |= Qt::BottomEdge;
+		}
+		
+		return Edges;
+	}
+
+	static void updateCursor(QWidget* Widget, Qt::Edges Edges)
+	{
+		bool Horizontal = Edges & (Qt::LeftEdge | Qt::RightEdge);
+		bool Vertical = Edges & (Qt::TopEdge | Qt::BottomEdge);
+		if (Horizontal && Vertical)
+		{
+			bool Forward = (Edges == (Qt::LeftEdge | Qt::TopEdge)) || (Edges == (Qt::RightEdge | Qt::BottomEdge));
+			Widget->setCursor(Forward ? Qt::SizeFDiagCursor : Qt::SizeBDiagCursor);
+		}
+		else if (Horizontal)
+		{
+			Widget->setCursor(Qt::SizeHorCursor);
+		}
+		else if (Vertical)
+		{
+			Widget->setCursor(Qt::SizeVerCursor);
+		}
+		else
+		{
+			Widget->unsetCursor();
+		}
+	}
+
+	CFloatingDockContainer* m_Window;
+	QList<QPointer<QWidget>> m_Watched;
+};
+
+
+//============================================================================
+void FloatingDockContainerPrivate::updateToolBarMode()
+{
+	const bool Mode = DockContainer->isFloatingToolBar();
+	if (Mode == ToolBarMode)
+	{
+		return;
+	}
+
+	ToolBarMode = Mode;
+	const bool WasVisible = _this->isVisible();
+	if (Mode)
+	{
+		// bascially QToolBar
+		_this->setWindowFlags(Qt::Tool | Qt::FramelessWindowHint);
+		int Margin = internal::floatingToolBarMargin();
+		DockContainer->setFrameStyle(QFrame::Panel | QFrame::Raised);
+		DockContainer->setLineWidth(1);
+		DockContainer->layout()->setContentsMargins(Margin - 1, Margin - 1, Margin - 1, Margin - 1);
+		ToolBarResizer = new CFloatingToolBarResizer(_this, DockContainer);
+	}
+	else
+	{
+		_this->setWindowFlags(NormalFlags);
+		DockContainer->setFrameStyle(QFrame::NoFrame);
+		DockContainer->layout()->setContentsMargins(0, 0, 0, 0);
+		delete ToolBarResizer;
+		ToolBarResizer = nullptr;
+	}
+
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
+	if (TitleBar)
+	{
+		TitleBar->setVisible(!Mode);
+	}
+#endif
+
+	if (WasVisible)
+	{
+		_this->show();
+	}
+}
+
+
+//============================================================================
 void CFloatingDockContainer::onDockAreasAddedOrRemoved()
 {
 	ADS_PRINT("CFloatingDockContainer::onDockAreasAddedOrRemoved()");
+	d->updateToolBarMode();
 	auto TopLevelDockArea = d->DockContainer->topLevelDockArea();
 	if (TopLevelDockArea)
 	{

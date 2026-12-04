@@ -59,6 +59,10 @@
 #include "AutoHideDockContainer.h"
 #include "AutoHideSideBar.h"
 #include "AutoHideTab.h"
+#include "DockToolBar.h"
+
+#include <QSplitterHandle>
+#include <QToolBar>
 
 #include <functional>
 #include <iostream>
@@ -332,14 +336,36 @@ public:
 	 */
 	void onVisibleDockAreaCountChanged();
 
+	bool ToolBarUpdatePending = false;
+
+	/**
+	 * Runs updateToolBarSplitters() once the current changes are done
+	 */
+	void scheduleToolBarUpdate()
+	{
+		if (ToolBarUpdatePending)
+		{
+			return;
+		}
+
+		ToolBarUpdatePending = true;
+		QTimer::singleShot(0, _this, [this]
+		{
+			ToolBarUpdatePending = false;
+			_this->updateToolBarSplitters();
+		});
+	}
+
 	void emitDockAreasRemoved()
 	{
+		scheduleToolBarUpdate();
 		onVisibleDockAreaCountChanged();
 		Q_EMIT _this->dockAreasRemoved();
 	}
 
 	void emitDockAreasAdded()
 	{
+		scheduleToolBarUpdate();
 		onVisibleDockAreaCountChanged();
 		Q_EMIT _this->dockAreasAdded();
 	}
@@ -392,6 +418,8 @@ public:
 		CDockAreaWidget* DockArea = qobject_cast<CDockAreaWidget*>(_this->sender());
 		VisibleDockAreaCount += Visible ? 1 : -1;
 		onVisibleDockAreaCountChanged();
+		// a closed toolbar leaves its line
+		scheduleToolBarUpdate();
 		Q_EMIT _this->dockAreaViewToggled(DockArea, Visible);
 	}
 }; // struct DockContainerWidgetPrivate
@@ -1024,6 +1052,8 @@ void DockContainerWidgetPrivate::appendDockAreas(const QList<CDockAreaWidget*> N
 			&CDockAreaWidget::viewToggled,
 			_this,
 			std::bind(&DockContainerWidgetPrivate::onDockAreaViewToggled, this, std::placeholders::_1));
+		// docked and floating toolbars size differently
+		DockArea->updateToolBarConstraints();
 	}
 }
 
@@ -1626,6 +1656,12 @@ bool CDockContainerWidget::event(QEvent *e)
 		d->zOrderIndex = ++zOrderCounter;
 	}
 
+	// toolbar lines are packed once the splitters have their size
+	if (e->type() == QEvent::Show)
+	{
+		d->scheduleToolBarUpdate();
+	}
+
 	return Result;
 }
 
@@ -1663,7 +1699,8 @@ CFloatingDockContainer* CDockContainerWidget::floatingWidgetFromDropEvent(
 void CDockContainerWidget::dragEnterEvent(QDragEnterEvent* e)
 {
 	auto FloatingWidget = floatingWidgetFromDropEvent(e, d->DockManager);
-	if (!FloatingWidget || FloatingWidget->dockContainer() == this)
+	// nothing docks into a floating toolbar
+	if (!FloatingWidget || FloatingWidget->dockContainer() == this || isFloatingToolBar())
 	{
 		QFrame::dragEnterEvent(e);
 		return;
@@ -1677,7 +1714,7 @@ void CDockContainerWidget::dragEnterEvent(QDragEnterEvent* e)
 void CDockContainerWidget::dragMoveEvent(QDragMoveEvent* e)
 {
 	auto FloatingWidget = floatingWidgetFromDropEvent(e, d->DockManager);
-	if (!FloatingWidget || FloatingWidget->dockContainer() == this)
+	if (!FloatingWidget || FloatingWidget->dockContainer() == this || isFloatingToolBar())
 	{
 		QFrame::dragMoveEvent(e);
 		return;
@@ -1685,6 +1722,15 @@ void CDockContainerWidget::dragMoveEvent(QDragMoveEvent* e)
 
 	e->acceptProposedAction();
 	const QPoint GlobalPos = dropEventGlobalPos(e, this);
+
+	// a toolbar shows where it docks instead of the drop overlays
+	if (CDockAreaWidget* ToolBarArea = FloatingWidget->dockContainer()->floatingToolBarArea())
+	{
+		auto Target = toolBarDropTarget(GlobalPos, ToolBarArea);
+		CDockToolBarDropIndicator::showTarget(d->DockManager, Target);
+		CFloatingDockContainer::platformDragUpdateDropCandidate(this, GlobalPos, Target.isValid());
+		return;
+	}
 	d->updateDropOverlays(GlobalPos, FloatingWidget);
 
 	// Record the drop candidate so the drag source can dock the floating
@@ -1708,6 +1754,7 @@ void CDockContainerWidget::dragLeaveEvent(QDragLeaveEvent* e)
 
 	d->DockManager->containerOverlay()->hideOverlay();
 	d->DockManager->dockAreaOverlay()->hideOverlay();
+	CDockToolBarDropIndicator::hideTarget(d->DockManager);
 }
 
 
@@ -1715,7 +1762,7 @@ void CDockContainerWidget::dragLeaveEvent(QDragLeaveEvent* e)
 void CDockContainerWidget::dropEvent(QDropEvent* e)
 {
 	auto FloatingWidget = floatingWidgetFromDropEvent(e, d->DockManager);
-	if (!FloatingWidget || FloatingWidget->dockContainer() == this)
+	if (!FloatingWidget || FloatingWidget->dockContainer() == this || isFloatingToolBar())
 	{
 		QFrame::dropEvent(e);
 		return;
@@ -1915,6 +1962,17 @@ void CDockContainerWidget::dropFloatingWidget(CFloatingDockContainer* FloatingWi
 	const QPoint& TargetPos)
 {
     ADS_PRINT("CDockContainerWidget::dropFloatingWidget");
+	if (CDockAreaWidget* ToolBarArea = FloatingWidget->dockContainer()->floatingToolBarArea())
+	{
+		CDockToolBarDropIndicator::hideTarget(d->DockManager);
+		if (dropToolBar(ToolBarArea, toolBarDropTarget(TargetPos, ToolBarArea)))
+		{
+			window()->activateWindow();
+			d->DockManager->notifyFloatingWidgetDrop(FloatingWidget);
+		}
+		return;
+	}
+
 	CDockWidget* SingleDroppedDockWidget = FloatingWidget->topLevelDockWidget();
 	CDockWidget* SingleDockWidget = topLevelDockWidget();
 	auto dropArea = InvalidDockWidgetArea;
@@ -2149,6 +2207,7 @@ bool CDockContainerWidget::restoreState(CDockingStateReader& s, bool Testing)
 	d->RootSplitter = qobject_cast<CDockSplitter*>(NewRootSplitter);
 	OldRoot->deleteLater();
 	delete li;
+	d->scheduleToolBarUpdate();
 
 	return true;
 }
@@ -2498,6 +2557,638 @@ void CDockContainerWidget::handleAutoHideWidgetEvent(QEvent* e, QWidget* w)
 		}
 		return;
 		return;
+	}
+}
+
+
+//============================================================================
+// Toolbars
+//============================================================================
+
+static QRect rectIn(const QWidget* Widget, const QWidget* Container)
+{
+	return QRect(Widget->mapTo(Container, QPoint(0, 0)), Widget->size());
+}
+
+
+static bool isHorizontalSide(DockWidgetArea Side)
+{
+	return Side == TopDockWidgetArea || Side == BottomDockWidgetArea;
+}
+
+
+static int edgeOf(const QRect& Rect, DockWidgetArea Side)
+{
+	switch (Side)
+	{
+	case LeftDockWidgetArea: return Rect.left();
+	case RightDockWidgetArea: return Rect.right();
+	case TopDockWidgetArea: return Rect.top();
+	default: return Rect.bottom();
+	}
+}
+
+
+/**
+ * The strip of the given thickness along one side inside a rect
+ */
+static QRect edgeStrip(const QRect& Rect, DockWidgetArea Side, int Thickness)
+{
+	Thickness = qMax(1, qMin(Thickness, isHorizontalSide(Side) ? Rect.height() : Rect.width()));
+	switch (Side)
+	{
+	case LeftDockWidgetArea: return QRect(Rect.left(), Rect.top(), Thickness, Rect.height());
+	case RightDockWidgetArea: return QRect(Rect.right() - Thickness + 1, Rect.top(), Thickness, Rect.height());
+	case TopDockWidgetArea: return QRect(Rect.left(), Rect.top(), Rect.width(), Thickness);
+	default: return QRect(Rect.left(), Rect.bottom() - Thickness + 1, Rect.width(), Thickness);
+	}
+}
+
+
+static int pickSize(Qt::Orientation Orientation, const QSize& Size)
+{
+	return (Orientation == Qt::Horizontal) ? Size.width() : Size.height();
+}
+
+
+/**
+ * Length of a toolbar area along the toolbar in the given orientation
+ */
+static int toolBarLength(CDockAreaWidget* ToolBarArea, Qt::Orientation Orientation)
+{
+	const QSize Hint = ToolBarArea->toolBarSizeHint();
+	if (ToolBarArea->toolBarOrientation() == Orientation)
+	{
+		return pickSize(Orientation, Hint);
+	}
+	return qMax(Hint.width(), Hint.height());
+}
+
+
+/**
+ * The fixed size of a toolbar, or a line of them, lying across a splitter of
+ * the given orientation, -1 for anything else
+ */
+static int toolBarThicknessAcross(QWidget* Widget, Qt::Orientation Orientation)
+{
+	if (auto DockArea = qobject_cast<CDockAreaWidget*>(Widget))
+	{
+		if (!DockArea->isToolBarArea() || DockArea->toolBarOrientation() == Orientation)
+		{
+			return -1;
+		}
+		return pickSize(Orientation, DockArea->maximumSize());
+	}
+
+	auto Line = qobject_cast<QSplitter*>(Widget);
+	if (!internal::isToolBarLine(Line) || Line->orientation() == Orientation)
+	{
+		return -1;
+	}
+
+	int Thickness = -1;
+	for (int i = 0; i < Line->count(); ++i)
+	{
+		if (!Line->widget(i)->isHidden())
+		{
+			Thickness = qMax(Thickness, pickSize(Orientation, Line->widget(i)->maximumSize()));
+		}
+	}
+	return Thickness;
+}
+
+
+//============================================================================
+CDockAreaWidget* CDockContainerWidget::floatingToolBarArea() const
+{
+	if (!isFloating())
+	{
+		return nullptr;
+	}
+
+	for (const auto& DockArea : d->DockAreas)
+	{
+		if (DockArea && DockArea->isToolBarArea())
+		{
+			return DockArea;
+		}
+	}
+	return nullptr;
+}
+
+
+//============================================================================
+bool CDockContainerWidget::isFloatingToolBar() const
+{
+	return floatingToolBarArea() != nullptr;
+}
+
+
+//============================================================================
+DockToolBarDropTarget CDockContainerWidget::toolBarDropTarget(const QPoint& GlobalPos,
+	CDockAreaWidget* ToolBarArea) const
+{
+	DockToolBarDropTarget Result;
+	QToolBar* ToolBar = internal::toolBarOf(ToolBarArea);
+	if (!ToolBar || isFloating() || !isVisible())
+	{
+		return Result;
+	}
+
+	const QPoint Pos = mapFromGlobal(GlobalPos);
+	if (!rect().contains(Pos))
+	{
+		return Result;
+	}
+
+	// Over a docked toolbar: the middle of it joins its line before or
+	// after it, its edges start a new line next to the whole line
+	for (const auto& DockArea : d->DockAreas)
+	{
+		if (!DockArea || DockArea == ToolBarArea || DockArea->isHidden() || !DockArea->isToolBarArea())
+		{
+			continue;
+		}
+
+		const QRect Rect = rectIn(DockArea, this);
+		if (!Rect.contains(Pos))
+		{
+			continue;
+		}
+
+		const Qt::Orientation Orientation = DockArea->toolBarOrientation();
+		const bool Horizontal = (Orientation == Qt::Horizontal);
+		const int Along = Horizontal ? Pos.x() - Rect.left() : Pos.y() - Rect.top();
+		const int Length = Horizontal ? Rect.width() : Rect.height();
+		const int Across = Horizontal ? Pos.y() - Rect.top() : Pos.x() - Rect.left();
+		const int Thickness = Horizontal ? Rect.height() : Rect.width();
+		Result.Orientation = Orientation;
+		if (Across < Thickness / 4 || Across >= Thickness - Thickness / 4)
+		{
+			QWidget* Line = DockArea;
+			auto Splitter = qobject_cast<QSplitter*>(DockArea->parentWidget());
+			if (internal::isToolBarLine(Splitter))
+			{
+				Line = Splitter;
+			}
+
+			const bool Before = Across < Thickness / 2;
+			Result.Node = Line;
+			Result.Side = Horizontal ? (Before ? TopDockWidgetArea : BottomDockWidgetArea)
+				: (Before ? LeftDockWidgetArea : RightDockWidgetArea);
+			Result.Preview = edgeStrip(rectIn(Line, this), Result.Side, Thickness / 3);
+		}
+		else
+		{
+			// the last toolbar of a line stretches, past its buttons is after it
+			const int Natural = qBound(1, pickSize(Orientation, DockArea->toolBarSizeHint()), Length);
+			const bool Before = Along < Natural / 2;
+			Result.Node = DockArea;
+			Result.Side = Horizontal ? (Before ? LeftDockWidgetArea : RightDockWidgetArea)
+				: (Before ? TopDockWidgetArea : BottomDockWidgetArea);
+			const int DraggedLength = toolBarLength(ToolBarArea, Orientation);
+			if (Before)
+			{
+				Result.Preview = edgeStrip(Rect, Result.Side, qMin(DraggedLength, Length / 2));
+			}
+			else
+			{
+				// right after the buttons
+				QRect Rest = Rect;
+				if (Horizontal)
+				{
+					Rest.setLeft(Rect.left() + qMin(Natural, Length - Length / 2));
+				}
+				else
+				{
+					Rest.setTop(Rect.top() + qMin(Natural, Length - Length / 2));
+				}
+				Result.Preview = edgeStrip(Rest, Horizontal ? LeftDockWidgetArea : TopDockWidgetArea,
+					qMin(DraggedLength, Horizontal ? Rest.width() : Rest.height()));
+			}
+		}
+		return Result;
+	}
+
+	// Otherwise the area under the cursor, or right next to it over a
+	// splitter handle
+	CDockAreaWidget* TargetArea = nullptr;
+	int BestDistance = 8;
+	for (const auto& DockArea : d->DockAreas)
+	{
+		if (!DockArea || DockArea == ToolBarArea || DockArea->isHidden() || DockArea->isToolBarArea()
+		 || DockArea->isAutoHide())
+		{
+			continue;
+		}
+
+		const QRect Rect = rectIn(DockArea, this);
+		const int Dx = qMax(qMax(Rect.left() - Pos.x(), Pos.x() - Rect.right()), 0);
+		const int Dy = qMax(qMax(Rect.top() - Pos.y(), Pos.y() - Rect.bottom()), 0);
+		if (Dx + Dy < BestDistance)
+		{
+			BestDistance = Dx + Dy;
+			TargetArea = DockArea;
+		}
+	}
+
+	if (!TargetArea)
+	{
+		return Result;
+	}
+
+	// The area and the splitters above it, up to the root
+	const QRect AreaRect = rectIn(TargetArea, this);
+	QList<QWidget*> Chain{TargetArea};
+	for (QWidget* Widget = TargetArea->parentWidget(); Widget && Widget != this; Widget = Widget->parentWidget())
+	{
+		if (!qobject_cast<QSplitter*>(Widget))
+		{
+			break;
+		}
+
+		Chain.append(Widget);
+		if (Widget == d->RootSplitter)
+		{
+			break;
+		}
+	}
+
+	// Each side of the area offers the nodes that share its edge, each with
+	// a different extent along it. A band along the edge is split between
+	// them, the outermost one right at the edge
+	const int Slice = 16;
+	DockWidgetArea BestSide = InvalidDockWidgetArea;
+	int BestSideDistance = 0;
+	int BestBand = 0;
+	QList<QWidget*> BestNodes;
+	for (auto Side : {LeftDockWidgetArea, TopDockWidgetArea, RightDockWidgetArea, BottomDockWidgetArea})
+	{
+		const int Edge = edgeOf(AreaRect, Side);
+		int Distance = 0;
+		switch (Side)
+		{
+		case LeftDockWidgetArea: Distance = Pos.x() - Edge; break;
+		case RightDockWidgetArea: Distance = Edge - Pos.x(); break;
+		case TopDockWidgetArea: Distance = Pos.y() - Edge; break;
+		default: Distance = Edge - Pos.y(); break;
+		}
+		Distance = qMax(Distance, 0);
+
+		QList<QWidget*> Nodes;
+		QPair<int, int> LastSpan;
+		for (QWidget* Node : Chain)
+		{
+			const QRect Rect = rectIn(Node, this);
+			// ancestors only grow, once one leaves the edge all do
+			if (qAbs(edgeOf(Rect, Side) - Edge) > 1)
+			{
+				break;
+			}
+
+			const QPair<int, int> Span = isHorizontalSide(Side) ? qMakePair(Rect.left(), Rect.right())
+				: qMakePair(Rect.top(), Rect.bottom());
+			if (!Nodes.isEmpty() && Span == LastSpan)
+			{
+				// same place for the toolbar, keep the outer node
+				Nodes.last() = Node;
+			}
+			else
+			{
+				Nodes.append(Node);
+			}
+			LastSpan = Span;
+		}
+
+		const int Extent = isHorizontalSide(Side) ? AreaRect.height() : AreaRect.width();
+		const int Band = qMin(Nodes.count() * Slice, Extent / 3);
+		if (Band <= 0 || Distance >= Band)
+		{
+			continue;
+		}
+
+		if (BestSide == InvalidDockWidgetArea || Distance < BestSideDistance)
+		{
+			BestSide = Side;
+			BestSideDistance = Distance;
+			BestBand = Band;
+			BestNodes = Nodes;
+		}
+	}
+
+	if (BestSide == InvalidDockWidgetArea)
+	{
+		return Result;
+	}
+
+	const int Index = qMin(BestSideDistance * BestNodes.count() / BestBand, BestNodes.count() - 1);
+	QWidget* Node = BestNodes[BestNodes.count() - 1 - Index];
+	Result.Node = Node;
+	Result.Side = BestSide;
+	Result.Orientation = isHorizontalSide(BestSide) ? Qt::Horizontal : Qt::Vertical;
+	Result.Preview = edgeStrip(rectIn(Node, this), BestSide,
+		internal::toolBarThickness(ToolBar, Result.Orientation));
+	return Result;
+}
+
+
+//============================================================================
+bool CDockContainerWidget::dropToolBar(CDockAreaWidget* ToolBarArea, const DockToolBarDropTarget& Target)
+{
+	if (!Target.isValid() || !internal::toolBarOf(ToolBarArea))
+	{
+		return false;
+	}
+
+	QWidget* Node = Target.Node;
+	if (Node != d->RootSplitter && internal::findParent<CDockContainerWidget*>(Node) != this)
+	{
+		return false;
+	}
+
+	// toolbars leave the container into a floating window when dragged
+	CDockContainerWidget* OldContainer = ToolBarArea->dockContainer();
+	if (OldContainer == this)
+	{
+		return false;
+	}
+
+	CFloatingDockContainer* FloatingWidget = OldContainer ? OldContainer->floatingWidget() : nullptr;
+	CDockWidget* DroppedDockWidget = ToolBarArea->currentDockWidget();
+	ToolBarArea->setToolBarOrientation(Target.Orientation);
+
+	const auto InsertParam = internal::dockAreaInsertParameters(Target.Side);
+	const Qt::Orientation Orientation = InsertParam.orientation();
+	// across a line of toolbars it takes its thickness, along it its length
+	const int NewSize = (Orientation != Target.Orientation)
+		? internal::toolBarThickness(internal::toolBarOf(ToolBarArea), Target.Orientation)
+		: toolBarLength(ToolBarArea, Target.Orientation);
+
+	QSplitter* Splitter = nullptr;
+	QWidget* Neighbor = Node;
+	QHash<QWidget*, int> OldSizes;
+	auto rememberSizes = [&OldSizes](QSplitter* Splitter)
+	{
+		const auto Sizes = Splitter->sizes();
+		for (int i = 0; i < Splitter->count(); ++i)
+		{
+			OldSizes[Splitter->widget(i)] = Sizes[i];
+		}
+	};
+
+	if (Node == d->RootSplitter)
+	{
+		Splitter = d->RootSplitter;
+		if (Splitter->count() <= 1)
+		{
+			Splitter->setOrientation(Orientation);
+		}
+
+		if (Splitter->orientation() != Orientation)
+		{
+			auto NewSplitter = d->newSplitter(Orientation);
+			OldSizes[Splitter] = pickSize(Orientation, Splitter->size());
+			QLayoutItem* li = d->Layout->replaceWidget(Splitter, NewSplitter);
+			delete li;
+			NewSplitter->addWidget(Splitter);
+			d->RootSplitter = NewSplitter;
+			Splitter = NewSplitter;
+		}
+		else
+		{
+			rememberSizes(Splitter);
+			Neighbor = InsertParam.append() ? Splitter->widget(Splitter->count() - 1) : Splitter->widget(0);
+		}
+
+		insertWidgetIntoSplitter(Splitter, ToolBarArea, InsertParam.append());
+		if (Splitter->isHidden())
+		{
+			Splitter->show();
+		}
+	}
+	else
+	{
+		auto Parent = qobject_cast<QSplitter*>(Node->parentWidget());
+		if (!Parent)
+		{
+			return false;
+		}
+
+		const int Index = Parent->indexOf(Node);
+		if (Parent->orientation() == Orientation)
+		{
+			rememberSizes(Parent);
+			Parent->insertWidget(Index + InsertParam.insertOffset(), ToolBarArea);
+			Splitter = Parent;
+		}
+		else
+		{
+			const auto ParentSizes = Parent->sizes();
+			auto NewSplitter = d->newSplitter(Orientation);
+			OldSizes[Node] = pickSize(Orientation, Node->size());
+			NewSplitter->addWidget(Node);
+			insertWidgetIntoSplitter(NewSplitter, ToolBarArea, InsertParam.append());
+			Parent->insertWidget(Index, NewSplitter);
+			Parent->setSizes(ParentSizes);
+			Splitter = NewSplitter;
+		}
+	}
+
+	// docked constraints first, the floating minimum would hold the size
+	ToolBarArea->updateToolBarConstraints();
+
+	// the toolbar takes its size from the node it docks next to
+	QList<int> Sizes;
+	for (int i = 0; i < Splitter->count(); ++i)
+	{
+		QWidget* Widget = Splitter->widget(i);
+		if (Widget == ToolBarArea)
+		{
+			Sizes.append(NewSize);
+		}
+		else if (Widget == Neighbor)
+		{
+			Sizes.append(qMax(OldSizes.value(Widget) - NewSize - Splitter->handleWidth(), 1));
+		}
+		else
+		{
+			Sizes.append(OldSizes.value(Widget, pickSize(Orientation, Widget->size())));
+		}
+	}
+	Splitter->setSizes(Sizes);
+
+	d->addDockAreasToList({ToolBarArea});
+	updateSplitterHandles(Splitter);
+	if (FloatingWidget)
+	{
+		FloatingWidget->finishDropOperation();
+	}
+
+	CDockWidget::emitTopLevelEventForWidget(DroppedDockWidget, false);
+	d->DockManager->notifyWidgetOrAreaRelocation(ToolBarArea);
+	updateToolBarSplitters();
+	dumpLayout();
+	return true;
+}
+
+
+//============================================================================
+void CDockContainerWidget::updateToolBarSplitters()
+{
+	for (auto Splitter : findChildren<QSplitter*>())
+	{
+		if (internal::findParent<CDockContainerWidget*>(Splitter) != this)
+		{
+			continue;
+		}
+
+		const Qt::Orientation Orientation = Splitter->orientation();
+		const bool Line = internal::isToolBarLine(Splitter);
+		int Last = -1;
+		for (int i = 0; i < Splitter->count(); ++i)
+		{
+			if (!Splitter->widget(i)->isHidden())
+			{
+				Last = i;
+			}
+		}
+
+		// a toolbar across the splitter has a fixed thickness
+		auto isFixed = [Orientation](QWidget* Widget)
+		{
+			auto DockArea = qobject_cast<CDockAreaWidget*>(Widget);
+			return DockArea && DockArea->isToolBarArea() && DockArea->toolBarOrientation() != Orientation;
+		};
+
+		// a line is as thick as its thickest toolbar
+		int LineThickness = 0;
+		for (int i = 0; Line && i < Splitter->count(); ++i)
+		{
+			auto DockArea = qobject_cast<CDockAreaWidget*>(Splitter->widget(i));
+			if (!DockArea->isHidden())
+			{
+				LineThickness = qMax(LineThickness,
+					internal::toolBarThickness(internal::toolBarOf(DockArea), Orientation));
+			}
+		}
+
+		for (int i = 0; i < Splitter->count(); ++i)
+		{
+			QWidget* Widget = Splitter->widget(i);
+			if (auto DockArea = qobject_cast<CDockAreaWidget*>(Widget); DockArea && DockArea->isToolBarArea())
+			{
+				DockArea->setToolBarLineThickness(LineThickness);
+			}
+
+			if (Line)
+			{
+				Splitter->setStretchFactor(i, (i == Last) ? 1 : 0);
+			}
+			else if (internal::isToolBarArea(Widget))
+			{
+				Splitter->setStretchFactor(i, 0);
+			}
+
+			if (i == 0)
+			{
+				continue;
+			}
+
+			// nothing to drag between toolbars or next to one
+			const bool Fixed = Line || isFixed(Widget) || isFixed(Splitter->widget(i - 1));
+			QSplitterHandle* Handle = Splitter->handle(i);
+			Handle->setEnabled(!Fixed);
+			if (Fixed)
+			{
+				Handle->setCursor(Qt::ArrowCursor);
+			}
+			else
+			{
+				Handle->setCursor((Orientation == Qt::Horizontal) ? Qt::SplitHCursor : Qt::SplitVCursor);
+			}
+		}
+
+		// pack the line like a toolbar area does
+		if (!Line || Last < 0 || !Splitter->isVisible())
+		{
+			continue;
+		}
+
+		auto Sizes = Splitter->sizes();
+		int Total = 0;
+		for (int Size : Sizes)
+		{
+			Total += Size;
+		}
+		if (Total <= 0)
+		{
+			continue;
+		}
+
+		int Used = 0;
+		for (int i = 0; i < Splitter->count(); ++i)
+		{
+			auto DockArea = qobject_cast<CDockAreaWidget*>(Splitter->widget(i));
+			if (i == Last || DockArea->isHidden())
+			{
+				continue;
+			}
+
+			Sizes[i] = pickSize(Orientation, DockArea->toolBarSizeHint());
+			Used += Sizes[i];
+		}
+		Sizes[Last] = qMax(Total - Used, 0);
+		Splitter->setSizes(Sizes);
+	}
+
+	// toolbars across a splitter take exactly their thickness, the rest goes
+	// to the nearest node that can take it
+	for (auto Splitter : findChildren<QSplitter*>())
+	{
+		if (internal::findParent<CDockContainerWidget*>(Splitter) != this || !Splitter->isVisible())
+		{
+			continue;
+		}
+
+		const Qt::Orientation Orientation = Splitter->orientation();
+		auto Sizes = Splitter->sizes();
+		bool Changed = false;
+		for (int i = 0; i < Splitter->count(); ++i)
+		{
+			const int Thickness = toolBarThicknessAcross(Splitter->widget(i), Orientation);
+			if (Thickness < 0 || Splitter->widget(i)->isHidden() || Sizes[i] == Thickness)
+			{
+				continue;
+			}
+
+			int Receiver = -1;
+			for (int Distance = 1; Distance < Splitter->count() && Receiver < 0; ++Distance)
+			{
+				for (int j : {i + Distance, i - Distance})
+				{
+					if (j >= 0 && j < Splitter->count() && !Splitter->widget(j)->isHidden()
+					 && toolBarThicknessAcross(Splitter->widget(j), Orientation) < 0)
+					{
+						Receiver = j;
+						break;
+					}
+				}
+			}
+
+			if (Receiver < 0)
+			{
+				continue;
+			}
+
+			Sizes[Receiver] = qMax(Sizes[Receiver] + Sizes[i] - Thickness, 0);
+			Sizes[i] = Thickness;
+			Changed = true;
+		}
+
+		if (Changed)
+		{
+			Splitter->setSizes(Sizes);
+		}
 	}
 }
 } // namespace ads

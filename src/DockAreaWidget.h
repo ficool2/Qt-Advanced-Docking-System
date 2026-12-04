@@ -98,6 +98,7 @@ private Q_SLOTS:
 	SideBarLocation calculateSideTabBarArea() const;
 
 protected:
+	virtual void resizeEvent(QResizeEvent* event) override;
 
 #ifdef Q_OS_WIN
 	/**
@@ -392,6 +393,36 @@ public:
      * this function returns true
      */
     bool isTopLevelArea() const;
+
+	/**
+	 * True if the area holds a dock widget with the DockWidgetToolBar feature
+	 */
+	bool isToolBarArea() const;
+
+	/**
+	 * Orientation of the toolbar of a toolbar area
+	 */
+	Qt::Orientation toolBarOrientation() const;
+
+	/**
+	 * Lays the toolbar of a toolbar area out in the given orientation
+	 */
+	void setToolBarOrientation(Qt::Orientation Orientation);
+
+	/**
+	 * Natural size of a toolbar area ie. handle + toolbar
+	 */
+	QSize toolBarSizeHint() const;
+
+	/**
+	 *
+	 */
+	void updateToolBarConstraints();
+
+	/**
+	 * Thickness
+	 */
+	void setToolBarLineThickness(int Thickness);
 
 
 public Q_SLOTS:

@@ -35,6 +35,7 @@
 #include "ads_globals.h"
 #include "AutoHideTab.h"
 #include "DockWidget.h"
+#include "DockToolBar.h"
 
 QT_FORWARD_DECLARE_CLASS(QXmlStreamWriter)
 
@@ -85,6 +86,7 @@ private:
 	friend AutoHideTabPrivate;
 	friend AutoHideDockContainerPrivate;
 	friend CAutoHideSideBar;
+	friend class CDockToolBarHandle;
 
 private Q_SLOTS:
 	void removeFromDockManager();
@@ -261,6 +263,28 @@ protected:
      */
     void handleAutoHideWidgetEvent(QEvent* e, QWidget* w);
 
+	/**
+	 * Where a toolbar area dragged to the given global position docks in
+	 * this container. Toolbars only dock into the main container: beside
+	 * another toolbar or at an edge of the area under the cursor or of a
+	 * splitter that shares that edge. Nearer the edge picks a larger splitter
+	 */
+	DockToolBarDropTarget toolBarDropTarget(const QPoint& GlobalPos,
+		CDockAreaWidget* ToolBarArea) const;
+
+	/**
+	 * Docks the toolbar area at the target, taking it out of its floating
+	 * container. Returns false for an invalid target
+	 */
+	bool dropToolBar(CDockAreaWidget* ToolBarArea, const DockToolBarDropTarget& Target);
+
+	/**
+	 * Keeps splitters next to toolbars from resizing them, packs the
+	 * toolbars of a line at their natural length and lets the last one take
+	 * the rest of the line
+	 */
+	void updateToolBarSplitters();
+
 public:
 	/**
 	 * Default Constructor
@@ -405,6 +429,16 @@ public:
 	 * Returns the dock manager that owns this container
 	 */
 	CDockManager* dockManager() const;
+
+	/**
+	 * True for a floating container that holds a toolbar
+	 */
+	bool isFloatingToolBar() const;
+
+	/**
+	 * The toolbar area of a floating toolbar container, else null
+	 */
+	CDockAreaWidget* floatingToolBarArea() const;
 
 
 Q_SIGNALS:
